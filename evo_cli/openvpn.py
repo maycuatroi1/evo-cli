@@ -706,9 +706,9 @@ def auth_commands(line, profile):
     if "SC:" in line:
         code = current_otp(profile)
         password = f"SCRV1:{base64.b64encode(password.encode()).decode()}:{base64.b64encode(code.encode()).decode()}"
-    elif profile.get("otp_url"):
+    elif profile.get("totp") or profile.get("otp_url"):
         # PIN+OTP servers take the code appended to the password; no challenge announces it.
-        password += fetch_otp(profile["otp_url"])
+        password += current_otp(profile)
     return f'username "Auth" {quote(username)}\npassword "Auth" {quote(password)}\n'
 
 

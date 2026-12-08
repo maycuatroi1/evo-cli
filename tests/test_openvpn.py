@@ -440,6 +440,12 @@ def test_otp_url_is_appended_without_a_challenge_and_scrv1_with_one(monkeypatch)
     assert "SCRV1:MTMwNw==:NjU0MzIx" in vpn.auth_commands(line, profile)
 
 
+def test_totp_is_appended_without_a_challenge(monkeypatch):
+    monkeypatch.setattr(vpn, "totp", lambda _: "123456")
+    profile = {"username": "u", "password": "4321", "totp": {"secret": SECRET}}
+    assert 'password "Auth" "4321123456"' in vpn.auth_commands("Need 'Auth' username/password", profile)
+
+
 def test_fetch_otp_checks_the_answer_without_echoing_the_link(monkeypatch):
     import urllib.error
 
