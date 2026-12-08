@@ -1,3 +1,4 @@
+import re
 import subprocess
 import sys
 
@@ -41,7 +42,7 @@ def _uv_install(monkeypatch, tmp_path, receipt):
 
 
 def _flat(output):
-    return " ".join(output.replace("│", " ").split())
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", output).replace("│", " ").split())
 
 
 def test_update_command_is_registered():
