@@ -2,6 +2,7 @@ import json
 import socket
 import struct
 import subprocess
+import sys
 import threading
 
 import pytest
@@ -9,6 +10,10 @@ from click.testing import CliRunner
 
 from evo_cli.cli import cli
 from evo_cli.commands.route import _dns, _dpi, _hosts, _page, _probe, _spoofdpi
+
+launchd_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="launchd domains are per POSIX uid; SpoofDPI runs on macOS only"
+)
 
 
 def test_route_registered():
@@ -406,6 +411,7 @@ def test_dns_agent_runs_the_watch_module_on_every_network_change(tmp_path, monke
     assert not _spoofdpi._write_dns_agent()
 
 
+@launchd_only
 def test_remove_drops_the_dns_agent_too(tmp_path, monkeypatch):
     monkeypatch.setenv("EVO_ROUTE_HOME", str(tmp_path))
     monkeypatch.setattr(_spoofdpi.Path, "home", lambda: tmp_path)
@@ -468,6 +474,7 @@ def _fake_launchctl(calls, bootstrap_codes):
     return run
 
 
+@launchd_only
 def test_bootstrap_retries_while_launchd_still_holds_the_booted_out_job(tmp_path, monkeypatch):
     monkeypatch.setattr(_spoofdpi.Path, "home", lambda: tmp_path)
     monkeypatch.setattr(_spoofdpi.time, "sleep", lambda seconds: None)
@@ -479,6 +486,7 @@ def test_bootstrap_retries_while_launchd_still_holds_the_booted_out_job(tmp_path
     assert calls == ["bootstrap"] * 3
 
 
+@launchd_only
 def test_a_failed_restart_clears_the_system_proxy(tmp_path, monkeypatch):
     monkeypatch.setattr(_spoofdpi.Path, "home", lambda: tmp_path)
     monkeypatch.setattr(_spoofdpi, "BOOTSTRAP_SECONDS", 0)
@@ -699,15 +707,17 @@ def test_open_on_linux_names_the_supported_systems(monkeypatch):
 def _profile(support, browser, profile, settings, extensions=None):
     root = support / browser / profile
     root.mkdir(parents=True)
-    (root / "Secure Preferences").write_text(json.dumps({"extensions": {"settings": settings}}))
+    (root / "Secure Preferences").write_text(json.dumps({"extensions": {"settings": settings}}), encoding="utf-8")
     for ext_id, name in (extensions or {}).items():
         version = root / "Extensions" / ext_id / "1.0_0"
         (version / "_locales" / "en").mkdir(parents=True)
         # Chrome writes manifests with a BOM, and most names are localised.
         (version / "manifest.json").write_text(
-            "\ufeff" + json.dumps({"name": "__MSG_extName__", "default_locale": "en"})
+            "\ufeff" + json.dumps({"name": "__MSG_extName__", "default_locale": "en"}), encoding="utf-8"
         )
-        (version / "_locales" / "en" / "messages.json").write_text(json.dumps({"extname": {"message": name}}))
+        (version / "_locales" / "en" / "messages.json").write_text(
+            json.dumps({"extname": {"message": name}}), encoding="utf-8"
+        )
 
 
 def test_browser_overrides_name_enabled_proxy_extensions_only(tmp_path):
