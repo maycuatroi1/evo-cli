@@ -72,7 +72,7 @@ def stub():
 def home(stub, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    creds = {"dokploy.lab.url": stub.url, "dokploy.lab.api_key": API_KEY}
+    creds = {"dokploy_lab_url": stub.url, "dokploy_lab_api_key": API_KEY}
 
     def fake_get(path):
         if path not in creds:
@@ -129,7 +129,7 @@ def test_http_error_exits_nonzero_with_message(home):
 def test_missing_credential_is_reported(home):
     result = CliRunner().invoke(cli, ["dokploy", "api", "GET", "project.all", "--instance", "other"])
     assert result.exit_code != 0
-    assert "dokploy.other.url" in result.output
+    assert "dokploy_other_url" in result.output
 
 
 def test_deploy_wait_reaches_done(home, stub):

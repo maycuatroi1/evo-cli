@@ -32,8 +32,8 @@ EPILOG = (
     "- `evo dokploy api GET compose.one composeId=abc --fields name,composeStatus`\n"
     "- `evo dokploy api POST compose.redeploy composeId=abc`\n"
     "- `evo dokploy deploy --compose abc --wait`\n\n"
-    "Keys are read from `evo cred` as `dokploy.<instance>.url` and "
-    "`dokploy.<instance>.api_key`. The full response goes to a 0600 file under "
+    "Keys are read from `evo cred` as `dokploy_url` and `dokploy_api_key`, or "
+    "`dokploy_INSTANCE_url` and `dokploy_INSTANCE_api_key` for another instance. The full response goes to a 0600 file under "
     "`~/.evo/dokploy/`; stdout only gets the status, that path and the requested fields, "
     "redacted."
 )
@@ -142,8 +142,9 @@ def _credential(key_path):
 
 
 def _connection(instance, url_key, key_key):
-    url = _credential(url_key or f"dokploy.{instance}.url")
-    key = _credential(key_key or f"dokploy.{instance}.api_key")
+    prefix = "dokploy" if instance == DEFAULT_INSTANCE else f"dokploy_{instance}"
+    url = _credential(url_key or f"{prefix}_url")
+    key = _credential(key_key or f"{prefix}_api_key")
     base = url.rstrip("/")
     if not base.endswith("/api"):
         base += "/api"
@@ -221,8 +222,8 @@ def _echo_result(status, procedure, path, raw, fields):
 
 instance_options = [
     click.option("--instance", default=DEFAULT_INSTANCE, show_default=True, help="Dokploy instance name in evo cred."),
-    click.option("--url-key", help="Credential key of the panel URL (default dokploy.<instance>.url)."),
-    click.option("--key-key", help="Credential key of the API key (default dokploy.<instance>.api_key)."),
+    click.option("--url-key", help="Credential key of the panel URL (default dokploy_url, or dokploy_INSTANCE_url)."),
+    click.option("--key-key", help="Credential key of the API key (default dokploy_api_key, or dokploy_INSTANCE_api_key)."),
 ]
 
 
