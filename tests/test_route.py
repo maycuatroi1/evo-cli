@@ -411,6 +411,33 @@ def test_dns_agent_runs_the_watch_module_on_every_network_change(tmp_path, monke
     assert not _spoofdpi._write_dns_agent()
 
 
+def test_spoofdpi_agent_logs_errors_only(tmp_path, monkeypatch):
+    import plistlib
+
+    monkeypatch.setattr(_spoofdpi.Path, "home", lambda: tmp_path)
+    assert _spoofdpi._write_agent("/opt/homebrew/bin/spoofdpi")
+    args = plistlib.loads(_spoofdpi.agent_path().read_bytes())["ProgramArguments"]
+    assert args[args.index("--log-level") + 1] == "error"
+    assert not _spoofdpi._write_agent("/opt/homebrew/bin/spoofdpi")
+
+
+@launchd_only
+def test_cap_log_truncates_in_place_and_keeps_the_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(_spoofdpi.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(_spoofdpi, "LOG_MAX_BYTES", 100)
+    monkeypatch.setattr(_spoofdpi, "LOG_TAIL_BYTES", 10)
+    log = _spoofdpi.log_path()
+    assert not _spoofdpi.cap_log()
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"x" * 95 + b"0123456789")
+    with log.open("ab") as spoofdpi:
+        assert _spoofdpi.cap_log()
+        spoofdpi.write(b"next\n")
+    assert log.read_bytes() == b"next\n"
+    assert log.with_name(f"{log.name}.1").read_bytes() == b"0123456789"
+    assert not _spoofdpi.cap_log()
+
+
 @launchd_only
 def test_remove_drops_the_dns_agent_too(tmp_path, monkeypatch):
     monkeypatch.setenv("EVO_ROUTE_HOME", str(tmp_path))
