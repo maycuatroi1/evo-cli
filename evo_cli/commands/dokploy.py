@@ -30,11 +30,12 @@ EPILOG = (
     "**Examples**\n\n"
     "- `evo dokploy api GET project.all --fields 0.name`\n"
     "- `evo dokploy api GET compose.one composeId=abc --fields name,composeStatus`\n"
-    "- `evo dokploy api POST compose.redeploy composeId=abc`\n"
+    "- `evo dokploy api POST compose.redeploy composeId=abc --yes`\n"
     "- `evo dokploy deploy --compose abc --wait`\n\n"
-    "Keys are read from `evo cred` as `dokploy_url` and `dokploy_api_key`, or "
-    "`dokploy_INSTANCE_url` and `dokploy_INSTANCE_api_key` for another instance. The full response goes to a 0600 file under "
-    "`~/.evo/dokploy/`; stdout only gets the status, that path and the requested fields, "
+    "Keys come from env vars (`DOKPLOY_URL`/`DOKPLOY_API_KEY`, or `DOKPLOY_<INSTANCE>_*` / "
+    "`<INSTANCE>_DOKPLOY_*`), else `evo cred` (`dokploy_url`/`dokploy_api_key`, "
+    "`dokploy_<instance>_*`, or `<instance>.dokploy.*`). The full response goes to a 0600 file "
+    "under `~/.evo/dokploy/`; stdout only gets the status, that path and the requested fields, "
     "redacted."
 )
 
@@ -141,10 +142,47 @@ def _credential(key_path):
     return value.strip()
 
 
+def _env_names_for(instance, kind):
+    if instance == DEFAULT_INSTANCE:
+        return ("DOKPLOY_URL",) if kind == "url" else ("DOKPLOY_API_KEY",)
+    tag = re.sub(r"[^A-Za-z0-9]+", "_", instance).upper().strip("_")
+    if kind == "url":
+        return (f"DOKPLOY_{tag}_URL", f"{tag}_DOKPLOY_URL", f"{tag}_DOKPLOY_BASE")
+    return (f"DOKPLOY_{tag}_API_KEY", f"{tag}_DOKPLOY_API_KEY")
+
+
+def _cred_keys_for(instance, kind):
+    suffix = "url" if kind == "url" else "api_key"
+    if instance == DEFAULT_INSTANCE:
+        return (f"dokploy_{suffix}",)
+    return (f"dokploy_{instance}_{suffix}", f"{instance}.dokploy.{suffix}")
+
+
+def _resolve_value(instance, kind, explicit_key):
+    if explicit_key:
+        return _credential(explicit_key)
+    env_names = _env_names_for(instance, kind)
+    for var in env_names:
+        value = os.environ.get(var, "").strip()
+        if value:
+            return value
+    keys = _cred_keys_for(instance, kind)
+    for key_path in keys:
+        try:
+            value = get_value(key_path)
+        except CredentialError:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise DokployError(f"credential {key_path} is empty")
+        return value.strip()
+    joined_keys = " or ".join(keys)
+    joined_env = " / ".join(env_names)
+    raise DokployError(f"credential {joined_keys} not found (or set {joined_env})")
+
+
 def _connection(instance, url_key, key_key):
-    prefix = "dokploy" if instance == DEFAULT_INSTANCE else f"dokploy_{instance}"
-    url = _credential(url_key or f"{prefix}_url")
-    key = _credential(key_key or f"{prefix}_api_key")
+    url = _resolve_value(instance, "url", url_key)
+    key = _resolve_value(instance, "api_key", key_key)
     base = url.rstrip("/")
     if not base.endswith("/api"):
         base += "/api"
@@ -222,8 +260,14 @@ def _echo_result(status, procedure, path, raw, fields):
 
 instance_options = [
     click.option("--instance", default=DEFAULT_INSTANCE, show_default=True, help="Dokploy instance name in evo cred."),
-    click.option("--url-key", help="Credential key of the panel URL (default dokploy_url, or dokploy_INSTANCE_url)."),
-    click.option("--key-key", help="Credential key of the API key (default dokploy_api_key, or dokploy_INSTANCE_api_key)."),
+    click.option(
+        "--url-key",
+        help="Credential key of the panel URL (default dokploy_url, dokploy_INSTANCE_url, or INSTANCE.dokploy.url).",
+    ),
+    click.option(
+        "--key-key",
+        help="Credential key of the API key (default dokploy_api_key, dokploy_INSTANCE_api_key, or INSTANCE.dokploy.api_key).",
+    ),
 ]
 
 
@@ -244,8 +288,9 @@ def dokploy_group():
 @click.argument("pairs", nargs=-1)
 @click.option("--body-file", type=click.Path(exists=True, dir_okay=False), help="JSON body for POST.")
 @click.option("--fields", help="Comma-separated dotted paths to print, e.g. name,mounts.*.mountPath.")
+@click.option("--yes", is_flag=True, help="Required for POST, which changes the panel.")
 @_with_instance
-def api_command(method, endpoint, pairs, body_file, fields, instance, url_key, key_key):
+def api_command(method, endpoint, pairs, body_file, fields, yes, instance, url_key, key_key):
     """Call a procedure; the body is saved to a private file, never printed."""
     method = method.upper()
     if not PROCEDURE.fullmatch(endpoint):
@@ -257,6 +302,11 @@ def api_command(method, endpoint, pairs, body_file, fields, instance, url_key, k
             body = json.loads(Path(body_file).read_text(encoding="utf-8"))
         except ValueError as exc:
             raise DokployError(f"{body_file} is not valid JSON") from exc
+    if method == "POST" and not yes:
+        sent = body if body is not None else params
+        names = sorted(sent) if isinstance(sent, dict) else _type_name(sent)
+        click.echo(f"would POST {endpoint} with fields {names}; add --yes to send", err=True)
+        raise click.exceptions.Exit(2)
     base, key = _connection(instance, url_key, key_key)
     status, raw = _request(base, key, method, endpoint, params, body)
     path = _store_body(endpoint, raw)
@@ -284,6 +334,9 @@ def deploy_command(compose_id, app_id, wait, timeout, interval, instance, url_ke
     path = _store_body(f"{kind}.deploy", raw)
     click.echo(f"HTTP {status} {kind}.deploy -> {path}")
     if not 200 <= status < 300:
+        data = _parse_json(raw)
+        if isinstance(data, dict) and isinstance(data.get("message"), str):
+            click.echo(f"message: {redact_string(data['message'])[:MESSAGE_LIMIT]}")
         raise click.exceptions.Exit(1)
     if not wait:
         return
