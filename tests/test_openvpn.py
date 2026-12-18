@@ -165,6 +165,17 @@ def test_default_gateway_is_the_physical_one(monkeypatch, platform, output, gate
     assert vpn.default_gateway() == gateway
 
 
+FAKE_ROAMING_OPENVPN = """
+import os, sys, time
+open(os.environ['LOG'], 'a').write(' '.join(['openvpn', *sys.argv[1:]]) + '\\n')
+open(os.environ['GW'], 'w').write('192.0.2.254')
+deadline = time.monotonic() + 10
+while '192.0.2.254' not in open(os.environ['LOG']).read() and time.monotonic() < deadline:
+    time.sleep(0.02)
+sys.exit(3)
+"""
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the wrapper is a POSIX shell script")
 @pytest.mark.parametrize(
     "platform,expected",
@@ -176,6 +187,8 @@ def test_default_gateway_is_the_physical_one(monkeypatch, platform, output, gate
                 "route -n add -host 198.51.100.7 192.0.2.1",
                 "openvpn --config $(touch pwned)",
                 "route -n delete -host 198.51.100.7",
+                "route -n add -host 198.51.100.7 192.0.2.254",
+                "route -n delete -host 198.51.100.7",
             ],
         ),
         (
@@ -183,23 +196,34 @@ def test_default_gateway_is_the_physical_one(monkeypatch, platform, output, gate
             [
                 "ip route replace 198.51.100.7/32 via 192.0.2.1",
                 "openvpn --config $(touch pwned)",
-                "ip route del 198.51.100.7/32 via 192.0.2.1",
+                "ip route replace 198.51.100.7/32 via 192.0.2.254",
+                "ip route del 198.51.100.7/32",
             ],
         ),
     ],
 )
-def test_split_tunnel_pins_its_server_around_openvpn(tmp_path, monkeypatch, platform, expected):
+def test_split_tunnel_pins_its_server_and_follows_a_new_gateway(tmp_path, monkeypatch, platform, expected):
     monkeypatch.setattr(vpn.sys, "platform", platform)
     monkeypatch.setattr(vpn, "default_gateway", lambda: "192.0.2.1")
-    for tool in ("route", "ip"):
-        (tmp_path / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> "$LOG"\n')
+    monkeypatch.setattr(vpn, "GATEWAY_POLL_SECONDS", 0.05)
+    answers = {
+        "route": ("-n get default", 'printf "gateway: %s\\ninterface: en0\\n" "$(cat "$GW")"'),
+        "ip": ("-4 route show default", 'echo "default via $(cat "$GW") dev wlan0 proto dhcp"'),
+    }
+    for tool, (query, answer) in answers.items():
+        script = f'#!/bin/sh\nif [ "$*" = "{query}" ]; then {answer}; exit; fi\necho "{tool} $*" >> "$LOG"\n'
+        (tmp_path / tool).write_text(script)
         (tmp_path / tool).chmod(0o755)
-    fake = "import os,sys; open(os.environ['LOG'],'a').write(' '.join(['openvpn',*sys.argv[1:]])+'\\n'); sys.exit(3)"
-    command = vpn.pin_remotes([sys.executable, "-c", fake, "--config", "$(touch pwned)"], ["198.51.100.7 1194 tcp4"])
+    gateway = tmp_path / "gateway"
+    gateway.write_text("192.0.2.1")
+    command = vpn.pin_remotes(
+        [sys.executable, "-c", FAKE_ROAMING_OPENVPN, "--config", "$(touch pwned)"], ["198.51.100.7 1194 tcp4"]
+    )
     log = tmp_path / "log"
-    env = {**vpn.os.environ, "PATH": f"{tmp_path}:{vpn.os.environ['PATH']}", "LOG": str(log)}
+    env = {**vpn.os.environ, "PATH": f"{tmp_path}:{vpn.os.environ['PATH']}", "LOG": str(log), "GW": str(gateway)}
     # OpenVPN's exit status survives the unpin, and its arguments never reach the shell as code.
-    assert subprocess.run(command, cwd=tmp_path, env=env, check=False).returncode == 3
+    assert subprocess.run(command, cwd=tmp_path, env=env, check=False, timeout=20).returncode == 3
+    time.sleep(0.3)
     assert log.read_text().splitlines() == expected
     assert not (tmp_path / "pwned").exists()
 
@@ -897,6 +921,24 @@ def test_connect_stacks_a_split_tunnel_beside_a_full_one_only(store, monkeypatch
     assert "default route" not in result.output and started, result.output
 
 
+@pytest.mark.parametrize(
+    "state,code,shown",
+    [
+        ({"state": "CONNECTED", "vpn_ip": "10.8.0.2"}, 0, "m1: already connected, tunnel IP 10.8.0.2"),
+        ({"state": "RECONNECTING"}, 1, "m1 already has a worker (RECONNECTING); use status or disconnect"),
+        ({"state": "UNKNOWN", "error": "Worker unavailable."}, 1, "(UNKNOWN: Worker unavailable.)"),
+    ],
+)
+def test_connect_to_a_running_profile_reports_its_state_and_starts_nothing(store, monkeypatch, state, code, shown):
+    vpn.save_profile("m1", {"config": CONFIG, "username": "u", "password": "p"})
+    monkeypatch.setattr(vpn, "request", lambda name, command="status": {"profile": name, **state})
+    monkeypatch.setattr("evo_cli.commands.openvpn.shutil.which", lambda _: "/fake/openvpn")
+    started = []
+    monkeypatch.setattr("evo_cli.commands.openvpn.subprocess.Popen", lambda command, **_: started.append(command))
+    result = CliRunner().invoke(cli, ["openvpn", "connect", "m1", "--no-watch"])
+    assert result.exit_code == code and shown in result.output and not started, result.output
+
+
 def test_connect_asks_for_sudo_when_the_workers_session_has_no_cached_password(store, monkeypatch):
     # sudo caches a password per terminal; the worker runs in its own session, where that cache does not reach.
     vpn.save_profile("m1", {"config": CONFIG, "username": "u", "password": "p"})
@@ -1055,7 +1097,7 @@ def test_watch_logs_reconnects_and_alerts_when_the_tunnel_drops(store, monkeypat
 
 def test_watch_clean_stop_and_ctrl_c_leave_no_alert(store, monkeypatch):
     result, notes = _watch(store, monkeypatch, [{"state": "CONNECTED", "vpn_ip": "10.8.0.2"}, {"state": "STOPPED"}])
-    assert result.exit_code == 0 and "m1: stopped." in result.output and notes == []
+    assert result.exit_code == 0 and "m1: stopped by a disconnect request" in result.output and notes == []
     result, notes = _watch(store, monkeypatch, [{"state": "CONNECTED", "vpn_ip": "10.8.0.2"}, KeyboardInterrupt()])
     assert result.exit_code == 0 and "keeps running in the background" in result.output and notes == []
 

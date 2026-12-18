@@ -199,7 +199,7 @@ def _watch(name):
             console.print(f"[dim]Watch: evo openvpn status {name} -w | Stop: evo openvpn disconnect {name}[/dim]")
         return
     if state["state"] == "STOPPED" and not state.get("error"):
-        click.echo(f"{name}: stopped.")
+        click.echo(f"{name}: stopped by a disconnect request (evo openvpn disconnect, from this or another shell).")
         return
     message = state.get("error") or "tunnel is down."
     _notify(f"{name} disconnected: {message}")
@@ -402,8 +402,15 @@ def connect(name, timeout, sudo_password_stdin, watch):
         raise click.ClickException("Install OpenVPN first (macOS: brew install openvpn; Linux: your package manager).")
     if _guard(vpn.uses_credentials, profile["config"]) and not (profile.get("username") and profile.get("password")):
         raise click.ClickException("Missing credentials; run evo openvpn credentials PROFILE.")
-    if _guard(vpn.request, name)["state"] != "STOPPED":
-        raise click.ClickException("This profile already has a worker; use status or disconnect first.")
+    current = _guard(vpn.request, name)
+    if current["state"] == "CONNECTED":
+        click.echo(f"{name}: already connected, tunnel IP {current.get('vpn_ip', 'unknown')}")
+        if sys.stdout.isatty() if watch is None else watch:
+            _watch(name)
+        return
+    if current["state"] != "STOPPED":
+        detail = f"{current['state']}: {current['error']}" if current.get("error") else current["state"]
+        raise click.ClickException(f"{name} already has a worker ({detail}); use status or disconnect first.")
     # Two tunnels that may both take the default route would fight over it; a split-tunnel profile stacks
     # beside any other. The external GUI is never controlled here.
     full = _guard(vpn.takes_default_route, profile["config"])

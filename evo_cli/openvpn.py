@@ -348,15 +348,20 @@ def remote_addresses(remotes):
     return addresses
 
 
+GATEWAY_POLL_SECONDS = 5
+
+
 def pin_remotes(command, remotes):
     """Wrap OpenVPN so the given hosts (a remote's first word) stay on the physical gateway while it runs.
 
     A split-tunnel profile adds no host route for its own server, so a full-tunnel VPN that is (or later comes)
     up would carry this handshake inside itself and break it on either side's reconnect. The same holds for
     an OTP URL's host, which a reconnect needs while the routes still lead into the tunnel that is down. The
-    wrapper runs as root with OpenVPN: pin each host, run OpenVPN, unpin after it exits. Addresses are
-    validated IPs, so they are safe to place in the script; the OpenVPN command is passed as arguments, never
-    interpolated.
+    wrapper runs as root with OpenVPN: pin each host, run OpenVPN, unpin after it exits. When the machine moves to
+    another network, a background loop moves the pins to the new gateway; pins left on the old one would fail
+    every reconnect (connection-failed) until the next connect. Addresses are validated IPs and a gateway read
+    at runtime is checked to be digits and dots, so both are safe in the script; the OpenVPN command is passed
+    as arguments, never interpolated.
     """
     gateway, addresses = default_gateway(), remote_addresses(remotes)
     if not gateway or not addresses:
@@ -364,16 +369,35 @@ def pin_remotes(command, remotes):
     if sys.platform == "darwin":
         pin = "route -n delete -host {0} >/dev/null 2>&1; route -n add -host {0} {1} >/dev/null"
         unpin = "route -n delete -host {0} >/dev/null 2>&1"
+        current = (
+            "route -n get default 2>/dev/null"
+            ' | awk \'$1=="gateway:"{g=$2} $1=="interface:"{i=$2} END{if (i !~ /^u?tun/) print g}\''
+        )
     else:
-        pin, unpin = "ip route replace {0}/32 via {1}", "ip route del {0}/32 via {1} 2>/dev/null"
-    script = "; ".join(
+        pin, unpin = "ip route replace {0}/32 via {1}", "ip route del {0}/32 2>/dev/null"
+        current = "ip -4 route show default 2>/dev/null | awk '$2==\"via\" && $5 !~ /^u?tun/ {print $3; exit}'"
+    follow = "; ".join(
+        [
+            # TERM during `wait` ends the loop at once; during a re-pin, only after it, so the unpin comes last.
+            f"( trap 'exit 0' TERM; last={gateway}",
+            f"while kill -0 $$ 2>/dev/null; do sleep {GATEWAY_POLL_SECONDS} & wait $!",
+            f"g=$({current})",
+            'case $g in "$last"|""|*[!0-9.]*) continue ;; esac',
+            *(pin.format(address, "$g") for address in addresses),
+            "last=$g; done ) </dev/null >/dev/null 2>&1 &",
+        ]
+    )
+    script = "\n".join(
         [
             *(pin.format(address, gateway) for address in addresses),
+            follow,
+            "follow=$!",
             # Survive the signals relayed by sudo so the unpin still runs; OpenVPN handles its own.
             "trap : HUP INT TERM",
             '"$@"',
             "code=$?",
-            *(unpin.format(address, gateway) for address in addresses),
+            'kill "$follow" 2>/dev/null; wait "$follow" 2>/dev/null',
+            *(unpin.format(address) for address in addresses),
             'exit "$code"',
         ]
     )
