@@ -60,6 +60,13 @@ DNS_RECHECK_SECONDS = 120
 # How long launchd gets to drop a booted-out job before evo stops retrying its bootstrap.
 BOOTSTRAP_SECONDS = 10
 
+# SpoofDPI's default `info` logs a warning for every client connection reset, megabytes a
+# second behind busy CLI sessions; the unrotated log filled a 30 GB disk (2026-12).
+LOG_LEVEL = "error"
+# The DNS agent caps the log at this size, keeping the newest LOG_TAIL_BYTES in <log>.1.
+LOG_MAX_BYTES = 10 * 1024 * 1024
+LOG_TAIL_BYTES = 1024 * 1024
+
 
 def config(dns_mode):
     """SpoofDPI's config, with the opened hosts resolving by ``dns_mode``: "https" or "system"."""
@@ -111,6 +118,26 @@ def dns_log_path():
     return Path.home() / "Library" / "Logs" / "evo-route-dns.log"
 
 
+def cap_log():
+    """Cut SpoofDPI's log back to empty once it passes LOG_MAX_BYTES; True when it did.
+
+    launchd keeps the log open with O_APPEND, so a rename would leave SpoofDPI writing to the old file,
+    while a truncate in place makes its next line land at the start.
+    """
+    path = log_path()
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return False
+    if size <= LOG_MAX_BYTES:
+        return False
+    with path.open("rb") as log:
+        log.seek(max(0, size - LOG_TAIL_BYTES))
+        path.with_name(f"{path.name}.1").write_bytes(log.read())
+    os.truncate(path, 0)
+    return True
+
+
 def listen():
     return f"{LISTEN_HOST}:{LISTEN_PORT}"
 
@@ -157,7 +184,7 @@ def install():
 
 
 def _program(exe):
-    return [exe, "--config", str(config_path()), "--no-tui", "--listen-addr", listen()]
+    return [exe, "--config", str(config_path()), "--no-tui", "--listen-addr", listen(), "--log-level", LOG_LEVEL]
 
 
 def _write_plist(label, job, log):
