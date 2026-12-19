@@ -4,7 +4,7 @@ from evo_cli.cli import cli
 
 
 def test_all_commands_are_registered():
-    for name in ("setup", "cfssh", "f-claude"):
+    for name in ("setup", "cfssh", "f-claude", "stickies"):
         assert name in cli.commands
 
 
